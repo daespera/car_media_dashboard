@@ -25,6 +25,7 @@ jobs:
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
         with:
+          flutter-version: "3.27.4"
           channel: stable
           cache: true
 
@@ -53,6 +54,13 @@ jobs:
       - name: Install Flutter dependencies
         working-directory: myapp
         run: flutter pub get
+
+      - name: Patch plugin compatibility
+        run: |
+          find "${PUB_CACHE:-$HOME/.pub-cache}" -name "build.gradle*" -type f -exec sed -i "s/proguard-android\.txt/proguard-android-optimize.txt/g" {} + || true
+          if [ -f myapp/lib/app_state.dart ]; then
+            sed -i "s|import '\.\./services/api_key_manager\.dart';|import 'services/api_key_manager.dart';|g" myapp/lib/app_state.dart
+          fi
 
       - name: Build Android APK
         working-directory: myapp
