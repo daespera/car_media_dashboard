@@ -82,6 +82,15 @@ export const ApiKeyManager = {
     safeDelete(KEYS.spotifyDisplayName);
   },
 
+  saveSpotifyClientId(clientId: string): void {
+    const clean = clientId.trim();
+    if (clean) {
+      safeSet(KEYS.spotifyClientId, clean);
+    } else {
+      safeDelete(KEYS.spotifyClientId);
+    }
+  },
+
   getSpotifyClientId(): string | null {
     return safeGet(KEYS.spotifyClientId);
   },
@@ -112,6 +121,7 @@ export const ApiKeyManager = {
 
   clearWorkbenchSettings(): void {
     safeDelete(KEYS.mapsKey);
+    safeDelete(KEYS.spotifyClientId);
     safeDelete(KEYS.vlcMediaSource);
     safeDelete(KEYS.vlcDeepLink);
   },

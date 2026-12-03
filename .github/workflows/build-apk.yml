@@ -40,11 +40,39 @@ jobs:
 
       - name: Prepare Capacitor Android project
         run: |
-          npm install --no-save @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7
+          npm install --no-save @capacitor/cli@7 @capacitor/android@7
           if [ ! -d "android" ]; then
             npx cap add android
           fi
           npx cap sync android
+          node -e '
+            const fs = require("fs");
+            const p = "android/app/src/main/AndroidManifest.xml";
+            let xml = fs.readFileSync(p, "utf8");
+            const perms = [
+              "<uses-permission android:name=\"android.permission.ACCESS_COARSE_LOCATION\" />",
+              "<uses-permission android:name=\"android.permission.ACCESS_FINE_LOCATION\" />",
+              "<uses-permission android:name=\"android.permission.READ_MEDIA_AUDIO\" />",
+              "<uses-permission android:name=\"android.permission.READ_MEDIA_VIDEO\" />",
+              "<uses-permission android:name=\"android.permission.READ_EXTERNAL_STORAGE\" android:maxSdkVersion=\"32\" />"
+            ];
+            const missing = perms.filter((line) => !xml.includes(line.split("\"")[1]));
+            if (missing.length) {
+              xml = xml.replace("<application", missing.join("\n    ") + "\n\n    <application");
+            }
+            if (!xml.includes("android:scheme=\"navmedia\"")) {
+              const intentFilter = [
+                "            <intent-filter>",
+                "                <action android:name=\"android.intent.action.VIEW\" />",
+                "                <category android:name=\"android.intent.category.DEFAULT\" />",
+                "                <category android:name=\"android.intent.category.BROWSABLE\" />",
+                "                <data android:scheme=\"navmedia\" android:host=\"callback\" />",
+                "            </intent-filter>"
+              ].join("\n");
+              xml = xml.replace("</activity>", intentFilter + "\n        </activity>");
+            }
+            fs.writeFileSync(p, xml);
+          '
 
       - name: Build Debug APK
         run: |

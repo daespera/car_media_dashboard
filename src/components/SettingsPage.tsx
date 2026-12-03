@@ -5,6 +5,10 @@ import {
   DEFAULT_SAMPLE_VLC_MEDIA,
   DEFAULT_VLC_DEEP_LINK,
 } from '../services/apiKeyManager';
+import {
+  SPOTIFY_APK_REDIRECT_URI,
+  SpotifyAuthService,
+} from '../services/spotifyAuthService';
 
 interface GuideDialogState {
   title: string;
@@ -17,6 +21,7 @@ export const SettingsPage: React.FC = () => {
   const {
     customMapsApiKey,
     hasProvisionedMapsKey,
+    spotifyClientId,
     vlcMediaSource,
     vlcDeepLink,
     closeSettings,
@@ -26,6 +31,8 @@ export const SettingsPage: React.FC = () => {
   } = useAppState();
 
   const [mapsKeyInput, setMapsKeyInput] = useState(customMapsApiKey);
+  const [spotifyClientIdInput, setSpotifyClientIdInput] =
+    useState(spotifyClientId);
   const [vlcSourceInput, setVlcSourceInput] = useState(
     vlcMediaSource || DEFAULT_SAMPLE_VLC_MEDIA,
   );
@@ -37,13 +44,15 @@ export const SettingsPage: React.FC = () => {
 
   useEffect(() => {
     setMapsKeyInput(customMapsApiKey);
+    setSpotifyClientIdInput(spotifyClientId);
     setVlcSourceInput(vlcMediaSource || DEFAULT_SAMPLE_VLC_MEDIA);
     setVlcDeepLinkInput(vlcDeepLink || DEFAULT_VLC_DEEP_LINK);
-  }, [customMapsApiKey, vlcMediaSource, vlcDeepLink]);
+  }, [customMapsApiKey, spotifyClientId, vlcMediaSource, vlcDeepLink]);
 
   const handleSave = () => {
     saveWorkbenchSettings({
       mapsKey: mapsKeyInput,
+      spotifyClientId: spotifyClientIdInput,
       vlcSource: vlcSourceInput,
       vlcDeepLink: vlcDeepLinkInput,
     });
@@ -52,7 +61,7 @@ export const SettingsPage: React.FC = () => {
 
   const handleClear = () => {
     clearWorkbenchSettings();
-    showToast('Stored Maps & VLC settings cleared');
+    showToast('Stored Maps, Spotify & VLC settings cleared');
   };
 
   return (
@@ -181,6 +190,51 @@ export const SettingsPage: React.FC = () => {
                 )}
               </button>
             </div>
+          </div>
+
+          <div className="my-6 h-[2px] bg-[#232C3B]" />
+
+          {/* Spotify */}
+          <div className="flex items-center justify-between">
+            <h2 className="text-base font-semibold text-[#F8FAFC]">Spotify</h2>
+            <button
+              type="button"
+              title="How to get a Spotify Client ID"
+              onClick={() =>
+                setGuideDialog({
+                  title: 'How to get a Spotify Client ID',
+                  steps: [
+                    'Log in to the Spotify Developer Dashboard (free) and click Create app.',
+                    `Add ${SPOTIFY_APK_REDIRECT_URI} (for the standalone Android APK) and/or ${SpotifyAuthService.redirectUri} under Redirect URIs in your app settings.`,
+                    'Copy your Client ID from Basic Information and paste it here (PKCE needs no Client Secret).',
+                  ],
+                  docsUrl: 'https://developer.spotify.com/dashboard',
+                  docsLabel: 'Open Spotify Dashboard',
+                })
+              }
+              className="w-8 h-8 flex items-center justify-center text-[#94A3B8] hover:text-white rounded-lg cursor-pointer"
+            >
+              <Info className="w-5 h-5" />
+            </button>
+          </div>
+          <p className="mt-1.5 text-[13px] text-[#94A3B8]">
+            Free OAuth Client ID for signing in and controlling Spotify Connect.
+          </p>
+
+          <div className="mt-3">
+            <label className="block text-[11px] text-[#94A3B8] mb-1">
+              Spotify Client ID
+            </label>
+            <input
+              type="text"
+              value={spotifyClientIdInput}
+              onChange={(e) => setSpotifyClientIdInput(e.target.value)}
+              placeholder="32-char Client ID"
+              className="w-full px-3 py-2.5 text-sm bg-[#131923] border border-[#334155] rounded-md text-[#F8FAFC] placeholder-[#64748B] focus:outline-none focus:border-[#10B981]"
+            />
+            <p className="mt-1.5 text-[11px] text-[#94A3B8] truncate">
+              Redirect URI: {SpotifyAuthService.redirectUri} (APK: {SPOTIFY_APK_REDIRECT_URI})
+            </p>
           </div>
 
           <div className="my-6 h-[2px] bg-[#232C3B]" />

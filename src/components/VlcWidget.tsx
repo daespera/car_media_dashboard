@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   AudioLines,
@@ -17,15 +17,25 @@ import {
   VolumeX,
 } from 'lucide-react';
 import { useAppState } from '../context/AppStateContext';
+import { DEFAULT_SAMPLE_VLC_MEDIA } from '../services/apiKeyManager';
 import {
+  collectFilesFromDirectoryHandle,
+  DEFAULT_VLC_MUSIC_FOLDER,
   formatMediaSize,
+  loadMusicDirectoryHandle,
+  saveMusicDirectoryHandle,
   VlcLibraryService,
   VlcLibrarySnapshot,
   VlcMediaEntry,
 } from '../services/vlcLibraryService';
 
 type VlcViewTab = 'player' | 'library';
-type DriveFilter = 'all' | 'externalOnly' | 'internalOnly';
+type DriveFilter = 'internalOnly' | 'externalOnly' | 'all';
+
+type DirectoryHandleWithPermission = FileSystemDirectoryHandle & {
+  queryPermission?: (opts: { mode: 'read' }) => Promise<PermissionState>;
+  requestPermission?: (opts: { mode: 'read' }) => Promise<PermissionState>;
+};
 
 function formatDuration(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds < 0) return '00:00';
@@ -61,8 +71,11 @@ export const VlcWidget: React.FC<{ mini: boolean }> = ({ mini }) => {
   } = useAppState();
 
   const [viewTab, setViewTab] = useState<VlcViewTab>('player');
-  const [driveFilter, setDriveFilter] = useState<DriveFilter>('all');
+  const [driveFilter, setDriveFilter] = useState<DriveFilter>('internalOnly');
   const [isScanning, setIsScanning] = useState(false);
+  const [hasLoadedLocalMusic, setHasLoadedLocalMusic] = useState(false);
+  const [savedMusicHandle, setSavedMusicHandle] =
+    useState<DirectoryHandleWithPermission | null>(null);
   const [librarySnapshot, setLibrarySnapshot] = useState<VlcLibrarySnapshot>(
     () => VlcLibraryService.createDefaultSnapshot(),
   );
@@ -78,7 +91,73 @@ export const VlcWidget: React.FC<{ mini: boolean }> = ({ mini }) => {
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const pickerModeRef = useRef<'music' | 'external'>('music');
   const autoPlayNextRef = useRef(false);
+  const vlcMediaSourceRef = useRef(vlcMediaSource);
+  vlcMediaSourceRef.current = vlcMediaSource;
+
+  const applyScannedSnapshot = useCallback(
+    (
+      snapshot: VlcLibrarySnapshot,
+      options: { isLocalMusic: boolean; autoCueFirst?: boolean },
+    ) => {
+      setLibrarySnapshot(snapshot);
+      if (options.isLocalMusic) {
+        setHasLoadedLocalMusic(true);
+        setDriveFilter('internalOnly');
+      }
+      const firstTrack = snapshot.items[0];
+      if (
+        options.autoCueFirst &&
+        firstTrack &&
+        vlcMediaSourceRef.current === DEFAULT_SAMPLE_VLC_MEDIA
+      ) {
+        setVlcMediaSource(
+          firstTrack.path,
+          `${firstTrack.title}.${firstTrack.extension.toLowerCase()}`,
+        );
+      }
+    },
+    [setVlcMediaSource],
+  );
+
+  // Restore previously granted local Music folder automatically on mount
+  useEffect(() => {
+    let cancelled = false;
+    const restoreSavedMusicFolder = async () => {
+      const handle =
+        (await loadMusicDirectoryHandle()) as DirectoryHandleWithPermission | null;
+      if (!handle || cancelled) return;
+      setSavedMusicHandle(handle);
+
+      try {
+        const perm = await handle.queryPermission?.({ mode: 'read' });
+        if (perm !== 'granted' || cancelled) return;
+
+        setIsScanning(true);
+        const files = await collectFilesFromDirectoryHandle(handle);
+        if (cancelled) return;
+        const snapshot = VlcLibraryService.buildSnapshotFromFileList(files, {
+          isExternalDrive: false,
+          volumeLabel: handle.name || 'Local Music',
+          rootPath: DEFAULT_VLC_MUSIC_FOLDER,
+        });
+        applyScannedSnapshot(snapshot, {
+          isLocalMusic: true,
+          autoCueFirst: true,
+        });
+      } catch {
+        // Ignore permission/read errors on restore
+      } finally {
+        if (!cancelled) setIsScanning(false);
+      }
+    };
+
+    void restoreSavedMusicFolder();
+    return () => {
+      cancelled = true;
+    };
+  }, [applyScannedSnapshot]);
 
   // Reset player error/position when media source changes
   useEffect(() => {
@@ -139,49 +218,86 @@ export const VlcWidget: React.FC<{ mini: boolean }> = ({ mini }) => {
     }
   }, [librarySnapshot.items, driveFilter]);
 
-  const handleSelectDirectoryOrFiles = async () => {
+  const handleSelectFolderOrFiles = async (
+    mode: 'music' | 'external' = 'music',
+  ) => {
+    pickerModeRef.current = mode;
     setIsScanning(true);
+
+    // If re-opening previously saved local Music folder and only permission prompt is needed
+    if (mode === 'music' && savedMusicHandle && !hasLoadedLocalMusic) {
+      try {
+        const perm = await savedMusicHandle.requestPermission?.({ mode: 'read' });
+        if (perm === 'granted') {
+          const files = await collectFilesFromDirectoryHandle(savedMusicHandle);
+          const snapshot = VlcLibraryService.buildSnapshotFromFileList(files, {
+            isExternalDrive: false,
+            volumeLabel: savedMusicHandle.name || 'Local Music',
+            rootPath: DEFAULT_VLC_MUSIC_FOLDER,
+          });
+          applyScannedSnapshot(snapshot, {
+            isLocalMusic: true,
+            autoCueFirst: true,
+          });
+          setIsScanning(false);
+          return;
+        }
+      } catch {
+        // Fall through to fresh picker
+      }
+    }
+
     try {
       const picker = (
         window as Window & {
-          showDirectoryPicker?: () => Promise<FileSystemDirectoryHandle>;
+          showDirectoryPicker?: (opts?: {
+            id?: string;
+            mode?: 'read' | 'readwrite';
+            startIn?: 'desktop' | 'documents' | 'downloads' | 'music' | 'pictures' | 'videos';
+          }) => Promise<FileSystemDirectoryHandle>;
         }
       ).showDirectoryPicker;
 
       if (picker) {
-        const dirHandle = await picker();
-        const collected: File[] = [];
+        const dirHandle = await picker({
+          id: mode === 'music' ? 'local-music' : 'external-drive',
+          mode: 'read',
+          startIn: mode === 'music' ? 'music' : 'downloads',
+        });
 
-        const walk = async (handle: FileSystemDirectoryHandle, depth = 0) => {
-          if (depth > 3) return;
-          for await (const entry of (
-            handle as unknown as {
-              values: () => AsyncIterable<FileSystemHandle>;
-            }
-          ).values()) {
-            if (entry.kind === 'file') {
-              const file = await (entry as FileSystemFileHandle).getFile();
-              collected.push(file);
-            } else if (entry.kind === 'directory') {
-              await walk(entry as FileSystemDirectoryHandle, depth + 1);
-            }
-          }
-        };
+        const files = await collectFilesFromDirectoryHandle(dirHandle);
+        if (mode === 'music') {
+          await saveMusicDirectoryHandle(dirHandle);
+          setSavedMusicHandle(dirHandle as DirectoryHandleWithPermission);
+        }
 
-        await walk(dirHandle);
-        const snapshot = VlcLibraryService.buildSnapshotFromFileList(
-          collected,
-          {
-            isExternalDrive: true,
-            volumeLabel: `Drive (${dirHandle.name})`,
-          },
+        const snapshot = VlcLibraryService.buildSnapshotFromFileList(files, {
+          isExternalDrive: mode === 'external',
+          volumeLabel:
+            mode === 'music'
+              ? dirHandle.name || 'Local Music'
+              : `Drive (${dirHandle.name})`,
+          rootPath:
+            mode === 'music' ? DEFAULT_VLC_MUSIC_FOLDER : dirHandle.name,
+        });
+
+        applyScannedSnapshot(snapshot, {
+          isLocalMusic: mode === 'music',
+          autoCueFirst: mode === 'music',
+        });
+        showToast(
+          `Loaded ${snapshot.items.length} file${snapshot.items.length === 1 ? '' : 's'} from ${dirHandle.name}`,
         );
-        setLibrarySnapshot(snapshot);
         setIsScanning(false);
         return;
       }
-    } catch {
-      // User cancelled or directory picker unsupported — fall back to file input
+    } catch (err) {
+      const errName = err instanceof Error ? err.name : '';
+      if (errName === 'AbortError') {
+        setIsScanning(false);
+        return;
+      }
+      // Directory picker unsupported in this browser/WebView — fall back to file picker
     }
 
     setIsScanning(false);
@@ -191,17 +307,28 @@ export const VlcWidget: React.FC<{ mini: boolean }> = ({ mini }) => {
   const handleFilesPicked = (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
     if (!files || files.length === 0) return;
+    const isExternal = pickerModeRef.current === 'external';
     const snapshot = VlcLibraryService.buildSnapshotFromFileList(files, {
-      isExternalDrive: true,
-      volumeLabel: 'External Drive (Selected)',
+      isExternalDrive: isExternal,
+      volumeLabel: isExternal ? 'External Drive (Selected)' : 'Local Music',
+      rootPath: isExternal ? 'External Drive' : DEFAULT_VLC_MUSIC_FOLDER,
     });
-    setLibrarySnapshot(snapshot);
+    applyScannedSnapshot(snapshot, {
+      isLocalMusic: !isExternal,
+      autoCueFirst: !isExternal,
+    });
+    showToast(
+      `Loaded ${snapshot.items.length} file${snapshot.items.length === 1 ? '' : 's'} from ${isExternal ? 'External Drive' : 'Local Music'}`,
+    );
     e.target.value = '';
   };
 
   const playLibraryEntry = (entry: VlcMediaEntry) => {
     autoPlayNextRef.current = true;
-    setVlcMediaSource(entry.path, `${entry.title}.${entry.extension.toLowerCase()}`);
+    setVlcMediaSource(
+      entry.path,
+      `${entry.title}.${entry.extension.toLowerCase()}`,
+    );
     setViewTab('player');
     setControlsVisible(false);
   };
@@ -251,6 +378,9 @@ export const VlcWidget: React.FC<{ mini: boolean }> = ({ mini }) => {
     }
   };
 
+  const localMusicVolume = librarySnapshot.volumes.find(
+    (v) => !v.isExternalDrive,
+  );
   const externalDrives = librarySnapshot.volumes.filter(
     (v) => v.isExternalDrive,
   );
@@ -371,7 +501,7 @@ export const VlcWidget: React.FC<{ mini: boolean }> = ({ mini }) => {
         ref={fileInputRef}
         type="file"
         multiple
-        accept="video/*,audio/*"
+        accept="audio/*,video/*"
         onChange={handleFilesPicked}
         className="hidden"
       />
@@ -380,34 +510,63 @@ export const VlcWidget: React.FC<{ mini: boolean }> = ({ mini }) => {
         <>
           {renderHeader(false)}
           <div className="flex-1 min-h-0 flex flex-col">
-            {/* External Storage Bar */}
+            {/* Default Local Music Folder & Storage Bar */}
             <div className="px-2.5 py-2 bg-[#131923] rounded-[10px] border border-white/10 flex items-center gap-2 shrink-0">
-              <Usb
-                className={`w-[18px] h-[18px] shrink-0 ${
-                  externalDrives.length > 0
-                    ? 'text-[#F97316]'
-                    : 'text-[#64748B]'
-                }`}
-              />
+              {driveFilter === 'externalOnly' ? (
+                <Usb
+                  className={`w-[18px] h-[18px] shrink-0 ${
+                    externalDrives.length > 0
+                      ? 'text-[#F97316]'
+                      : 'text-[#64748B]'
+                  }`}
+                />
+              ) : (
+                <Music
+                  className={`w-[18px] h-[18px] shrink-0 ${
+                    hasLoadedLocalMusic ? 'text-[#F97316]' : 'text-[#38BDF8]'
+                  }`}
+                />
+              )}
+
               <span className="flex-1 min-w-0 truncate text-xs text-[#E2E8F0]">
-                {externalDrives.length > 0
-                  ? externalDrives
-                      .map((d) => `${d.label} (${d.itemCount})`)
-                      .join(' · ')
-                  : 'Select a local folder or USB drive to mount media'}
+                {driveFilter === 'externalOnly'
+                  ? externalDrives.length > 0
+                    ? externalDrives
+                        .map((d) => `${d.label} (${d.itemCount})`)
+                        .join(' · ')
+                    : 'Select an external USB / SD folder'
+                  : hasLoadedLocalMusic && localMusicVolume
+                    ? `${localMusicVolume.label} (${localMusicVolume.itemCount}) · ${localMusicVolume.rootPath}`
+                    : `Default: ${DEFAULT_VLC_MUSIC_FOLDER}`}
               </span>
+
               <button
                 type="button"
-                onClick={handleSelectDirectoryOrFiles}
+                onClick={() =>
+                  void handleSelectFolderOrFiles(
+                    driveFilter === 'externalOnly' ? 'external' : 'music',
+                  )
+                }
                 className="px-2 py-1 text-[11px] font-medium text-[#38BDF8] hover:bg-white/5 rounded cursor-pointer shrink-0"
               >
-                Mount Drive
+                {driveFilter === 'externalOnly'
+                  ? 'Mount Drive'
+                  : hasLoadedLocalMusic
+                    ? 'Change Folder'
+                    : savedMusicHandle
+                      ? 'Open Music'
+                      : 'Select Music'}
               </button>
+
               <button
                 type="button"
                 disabled={isScanning}
-                title="Rescan external drives and library"
-                onClick={handleSelectDirectoryOrFiles}
+                title="Rescan local music folder and drives"
+                onClick={() =>
+                  void handleSelectFolderOrFiles(
+                    driveFilter === 'externalOnly' ? 'external' : 'music',
+                  )
+                }
                 className="p-1 text-[#94A3B8] hover:text-white rounded cursor-pointer shrink-0"
               >
                 <RefreshCw
@@ -420,9 +579,9 @@ export const VlcWidget: React.FC<{ mini: boolean }> = ({ mini }) => {
             <div className="flex items-center gap-1.5 my-2 shrink-0">
               {(
                 [
-                  ['all', 'All'],
+                  ['internalOnly', 'Local Music'],
                   ['externalOnly', 'External Drive'],
-                  ['internalOnly', 'Internal'],
+                  ['all', 'All'],
                 ] as const
               ).map(([value, label]) => {
                 const selected = driveFilter === value;
@@ -451,7 +610,7 @@ export const VlcWidget: React.FC<{ mini: boolean }> = ({ mini }) => {
                   <p className="mt-2 text-xs text-[#94A3B8]">
                     {driveFilter === 'externalOnly'
                       ? 'Select a local USB OTG / SD folder using Mount Drive.'
-                      : 'No local video or audio files found.'}
+                      : 'Tap Select Music to load tracks from your device Music folder.'}
                   </p>
                 </div>
               ) : (

@@ -36,6 +36,7 @@ interface AppStateContextValue {
   loadSettings: () => void;
   saveWorkbenchSettings: (params: {
     mapsKey: string;
+    spotifyClientId?: string;
     vlcSource: string;
     vlcDeepLink: string;
   }) => void;
@@ -128,7 +129,12 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({
   }, [loadSettings]);
 
   const saveWorkbenchSettings = useCallback(
-    (params: { mapsKey: string; vlcSource: string; vlcDeepLink: string }) => {
+    (params: {
+      mapsKey: string;
+      spotifyClientId?: string;
+      vlcSource: string;
+      vlcDeepLink: string;
+    }) => {
       const cleanMaps = params.mapsKey.trim();
       const cleanVlcSource =
         params.vlcSource.trim() || DEFAULT_SAMPLE_VLC_MEDIA;
@@ -136,6 +142,9 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({
         params.vlcDeepLink.trim() || DEFAULT_VLC_DEEP_LINK;
 
       ApiKeyManager.saveMapsKey(cleanMaps);
+      if (params.spotifyClientId !== undefined) {
+        ApiKeyManager.saveSpotifyClientId(params.spotifyClientId);
+      }
       ApiKeyManager.saveVlcUrl(cleanVlcSource);
       ApiKeyManager.saveVlcDeepLink(cleanVlcDeepLink);
       loadSettings();

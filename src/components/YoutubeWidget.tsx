@@ -1,5 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowLeft,
+  ChevronRight,
   Info,
   KeyRound,
   PauseCircle,
@@ -9,6 +11,7 @@ import {
   SkipBack,
   SkipForward,
   Tv,
+  Users,
   Volume2,
   VolumeX,
   X,
@@ -16,9 +19,15 @@ import {
 import { useAppState } from '../context/AppStateContext';
 import {
   STARTER_VIDEOS,
+  YouTubeChannelSummary,
   YouTubeService,
   YouTubeVideoSummary,
 } from '../services/youtubeService';
+
+interface ActiveChannelView {
+  title: string;
+  subtitle?: string;
+}
 
 export const YoutubeWidget: React.FC<{ mini: boolean }> = ({ mini }) => {
   const {
@@ -37,10 +46,20 @@ export const YoutubeWidget: React.FC<{ mini: boolean }> = ({ mini }) => {
   const [isMuted, setIsMuted] = useState(false);
   const [pausedByNav, setPausedByNav] = useState(false);
   const [isSearching, setIsSearching] = useState(false);
+  const [loadingLabel, setLoadingLabel] = useState('Searching YouTube...');
   const [showKeyBar, setShowKeyBar] = useState(false);
   const [searchViewOpen, setSearchViewOpen] = useState(false);
   const [showGuideDialog, setShowGuideDialog] = useState(false);
   const [queue, setQueue] = useState<YouTubeVideoSummary[]>(STARTER_VIDEOS);
+  const [channels, setChannels] = useState<YouTubeChannelSummary[]>([]);
+  const [activeChannel, setActiveChannel] = useState<ActiveChannelView | null>(
+    null,
+  );
+  const [previousSearchState, setPreviousSearchState] = useState<{
+    queue: YouTubeVideoSummary[];
+    channels: YouTubeChannelSummary[];
+  } | null>(null);
+  const [brokenThumbs, setBrokenThumbs] = useState<Record<string, boolean>>({});
 
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const isPlayingRef = useRef(false);
@@ -134,6 +153,58 @@ export const YoutubeWidget: React.FC<{ mini: boolean }> = ({ mini }) => {
     setYoutubeVideoId(item.videoId);
   };
 
+  const openChannel = async (target: {
+    channelId?: string;
+    channelUrl?: string;
+    title?: string;
+    subtitle?: string;
+  }) => {
+    const snapshotQueue = queue;
+    const snapshotChannels = channels;
+    const wasInChannel = activeChannel !== null;
+
+    setSearchViewOpen(true);
+    setIsSearching(true);
+    setLoadingLabel(`Loading ${target.title || 'channel'} videos...`);
+
+    const response = await YouTubeService.fetchChannelVideos({
+      channelId: target.channelId,
+      channelUrl: target.channelUrl,
+      title: target.title,
+      apiKey: youtubeApiKey,
+    });
+
+    setIsSearching(false);
+
+    if (response.videos.length === 0) {
+      showToast(
+        `No public videos found for ${response.channelTitle || target.title || 'channel'}`,
+      );
+      return;
+    }
+
+    if (!wasInChannel) {
+      setPreviousSearchState({
+        queue: snapshotQueue,
+        channels: snapshotChannels,
+      });
+    }
+    setActiveChannel({
+      title: response.channelTitle || target.title || 'Channel',
+      subtitle: target.subtitle,
+    });
+    setQueue(response.videos);
+  };
+
+  const exitChannelView = () => {
+    if (previousSearchState) {
+      setQueue(previousSearchState.queue);
+      setChannels(previousSearchState.channels);
+      setPreviousSearchState(null);
+    }
+    setActiveChannel(null);
+  };
+
   const submitQueryOrUrl = async (e?: React.FormEvent) => {
     e?.preventDefault();
     const raw = query.trim();
@@ -154,19 +225,37 @@ export const YoutubeWidget: React.FC<{ mini: boolean }> = ({ mini }) => {
       return;
     }
 
+    const channelTarget = YouTubeService.extractChannelTarget(raw);
+    if (channelTarget) {
+      setActiveChannel(null);
+      await openChannel({
+        channelId: channelTarget.channelId,
+        channelUrl: channelTarget.channelUrl,
+        title: raw,
+      });
+      return;
+    }
+
     setSearchViewOpen(true);
     setIsSearching(true);
-    const results = await YouTubeService.searchVideos({
+    setLoadingLabel('Searching YouTube...');
+    const { videos, channels: matchedChannels } = await YouTubeService.searchAll({
       query: raw,
       apiKey: youtubeApiKey,
     });
     setIsSearching(false);
 
-    if (results.length === 0) {
+    if (videos.length === 0 && matchedChannels.length === 0) {
       showToast(`No YouTube results found for "${raw}"`);
       return;
     }
-    setQueue(results);
+
+    setActiveChannel(null);
+    setPreviousSearchState(null);
+    setChannels(matchedChannels);
+    if (videos.length > 0) {
+      setQueue(videos);
+    }
   };
 
   const togglePlayPause = () => {
@@ -196,19 +285,15 @@ export const YoutubeWidget: React.FC<{ mini: boolean }> = ({ mini }) => {
     selectVideo(queue[nextIdx]);
   };
 
-  const openYoutubeApp = () => {
-    window.open(
-      `https://www.youtube.com/watch?v=${encodeURIComponent(activeVideoId)}`,
-      '_blank',
-      'noopener,noreferrer',
-    );
-  };
-
   const pausedForNav = pausedByNav || isNavigationSpeaking;
   const embedSrc = `https://www.youtube.com/embed/${encodeURIComponent(
     activeVideoId,
   )}?enablejsapi=1&playsinline=1&rel=0&origin=${encodeURIComponent(
     typeof window !== 'undefined' ? window.location.origin : '',
+  )}`;
+
+  const openYoutubeHref = `https://www.youtube.com/watch?v=${encodeURIComponent(
+    activeVideoId,
   )}`;
 
   return (
@@ -238,24 +323,19 @@ export const YoutubeWidget: React.FC<{ mini: boolean }> = ({ mini }) => {
               <li>
                 Create or copy an API Key under Credentials and paste it here
                 for optional quota-backed API search. Built-in YouTube search
-                works without a key.
+                and channel browsing work without a key.
               </li>
             </ol>
             <div className="mt-5 flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => {
-                  setShowGuideDialog(false);
-                  window.open(
-                    'https://console.cloud.google.com/apis/library/youtube.googleapis.com',
-                    '_blank',
-                    'noopener,noreferrer',
-                  );
-                }}
-                className="px-3 py-1.5 text-xs font-medium text-[#38BDF8] hover:bg-white/5 rounded-lg cursor-pointer"
+              <a
+                href="https://console.cloud.google.com/apis/library/youtube.googleapis.com"
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={() => setShowGuideDialog(false)}
+                className="px-3 py-1.5 text-xs font-medium text-[#38BDF8] hover:bg-white/5 rounded-lg"
               >
                 Open Cloud Console
-              </button>
+              </a>
               <button
                 type="button"
                 onClick={() => setShowGuideDialog(false)}
@@ -322,13 +402,14 @@ export const YoutubeWidget: React.FC<{ mini: boolean }> = ({ mini }) => {
           <Info className="w-[17px] h-[17px]" />
         </button>
 
-        <button
-          type="button"
-          onClick={openYoutubeApp}
-          className="px-2 py-1 text-[11px] font-semibold text-[#FF4D6D] hover:bg-white/5 rounded-lg cursor-pointer shrink-0"
+        <a
+          href={openYoutubeHref}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="px-2 py-1 text-[11px] font-semibold text-[#FF4D6D] hover:bg-white/5 rounded-lg shrink-0"
         >
           Open YT
-        </button>
+        </a>
       </div>
 
       {/* Optional API Key Bar */}
@@ -365,7 +446,7 @@ export const YoutubeWidget: React.FC<{ mini: boolean }> = ({ mini }) => {
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Search YouTube videos..."
+            placeholder="Search videos, channels, or @handle..."
             className="flex-1 min-w-0 px-3 py-2 text-[13px] bg-[#131923] border border-[#334155] rounded-[10px] text-[#F8FAFC] placeholder-[#64748B] focus:outline-none focus:border-[#FF0033]"
           />
           <button
@@ -449,9 +530,26 @@ export const YoutubeWidget: React.FC<{ mini: boolean }> = ({ mini }) => {
               <SkipForward className="w-[22px] h-[22px]" />
             </button>
 
-            <span className="ml-1.5 flex-1 min-w-0 truncate text-[11px] text-[#94A3B8]">
-              {activeSummary.channel} · {activeSummary.durationLabel}
-            </span>
+            {activeSummary.channelUrl || activeSummary.channelId ? (
+              <button
+                type="button"
+                title={`Browse ${activeSummary.channel} channel`}
+                onClick={() =>
+                  openChannel({
+                    channelId: activeSummary.channelId,
+                    channelUrl: activeSummary.channelUrl,
+                    title: activeSummary.channel,
+                  })
+                }
+                className="ml-1.5 flex-1 min-w-0 truncate text-left text-[11px] text-[#94A3B8] hover:text-[#F8FAFC] cursor-pointer"
+              >
+                {activeSummary.channel} · {activeSummary.durationLabel}
+              </button>
+            ) : (
+              <span className="ml-1.5 flex-1 min-w-0 truncate text-[11px] text-[#94A3B8]">
+                {activeSummary.channel} · {activeSummary.durationLabel}
+              </span>
+            )}
 
             <button
               type="button"
@@ -468,51 +566,202 @@ export const YoutubeWidget: React.FC<{ mini: boolean }> = ({ mini }) => {
           </div>
         </div>
 
-        {/* Search / Queue Overlay */}
+        {/* Search / Channel / Queue Overlay */}
         {searchViewOpen && (
           <div className="absolute inset-0 bg-[#0B0F17] overflow-y-auto py-1.5">
             {isSearching ? (
               <div className="h-full flex flex-col items-center justify-center gap-3">
                 <div className="w-7 h-7 border-2 border-[#FF0033] border-t-transparent rounded-full animate-spin" />
-                <span className="text-xs text-[#CBD5E1]">
-                  Searching YouTube...
-                </span>
+                <span className="text-xs text-[#CBD5E1]">{loadingLabel}</span>
               </div>
             ) : (
-              <div className="divide-y divide-[#1E293B]">
-                {queue.map((item) => {
-                  const isSelected = item.videoId === activeVideoId;
-                  return (
-                    <button
-                      key={item.videoId}
-                      type="button"
-                      onClick={() => selectVideo(item)}
-                      className={`w-full flex items-center gap-3 px-4 py-2.5 text-left transition-colors cursor-pointer ${
-                        isSelected
-                          ? 'bg-[#FF0033]/10'
-                          : 'hover:bg-[#131923]'
-                      }`}
-                    >
-                      {isSelected ? (
-                        <Play className="w-5 h-5 text-[#FF4D6D] shrink-0" />
-                      ) : (
-                        <Tv className="w-5 h-5 text-[#94A3B8] shrink-0" />
-                      )}
-                      <div className="flex-1 min-w-0">
-                        <div
-                          className={`text-[13px] truncate text-[#F1F5F9] ${
-                            isSelected ? 'font-semibold' : 'font-medium'
-                          }`}
-                        >
-                          {item.title}
-                        </div>
-                        <div className="text-[11px] text-[#94A3B8] truncate">
-                          {item.channel} · {item.durationLabel}
-                        </div>
+              <div>
+                {/* Active Channel Header */}
+                {activeChannel && (
+                  <div className="sticky top-0 z-10 flex items-center gap-2.5 px-3 py-2 bg-[#131923] border-b border-[#1E293B]">
+                    {previousSearchState && (
+                      <button
+                        type="button"
+                        onClick={exitChannelView}
+                        title="Back to search results"
+                        className="w-8 h-8 flex items-center justify-center rounded-lg bg-[#1E293B] hover:bg-[#334155] text-[#F1F5F9] cursor-pointer shrink-0"
+                      >
+                        <ArrowLeft className="w-4 h-4" />
+                      </button>
+                    )}
+                    <div className="flex-1 min-w-0">
+                      <div className="text-[13px] font-semibold text-[#F8FAFC] truncate">
+                        {activeChannel.title}
                       </div>
-                    </button>
-                  );
-                })}
+                      <div className="text-[11px] text-[#94A3B8] truncate">
+                        {activeChannel.subtitle
+                          ? `${activeChannel.subtitle} · ${queue.length} videos`
+                          : `${queue.length} channel videos`}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {/* Matching Channels Section */}
+                {!activeChannel && channels.length > 0 && (
+                  <div className="px-3 pt-1.5 pb-2 border-b border-[#1E293B]">
+                    <div className="flex items-center gap-1.5 px-1 pb-1.5 text-[11px] font-semibold uppercase tracking-wider text-[#94A3B8]">
+                      <Users className="w-3.5 h-3.5 text-[#FF4D6D]" />
+                      <span>Channels</span>
+                    </div>
+                    <div className="space-y-1.5">
+                      {channels.map((ch) => {
+                        const metaParts = [ch.handle, ch.subscriberCount].filter(
+                          Boolean,
+                        );
+                        const subtitle = metaParts.join(' · ');
+                        return (
+                          <button
+                            key={ch.channelId || ch.channelUrl}
+                            type="button"
+                            onClick={() =>
+                              openChannel({
+                                channelId: ch.channelId,
+                                channelUrl: ch.channelUrl,
+                                title: ch.title,
+                                subtitle,
+                              })
+                            }
+                            className="w-full flex items-center gap-3 px-3 py-2 rounded-xl bg-[#131923] hover:bg-[#1B2433] border border-[#1E293B] text-left transition-colors cursor-pointer"
+                          >
+                            {ch.avatarUrl ? (
+                              <img
+                                src={ch.avatarUrl}
+                                alt={ch.title}
+                                className="w-9 h-9 rounded-full object-cover bg-[#1E293B] shrink-0"
+                                referrerPolicy="no-referrer"
+                              />
+                            ) : (
+                              <div className="w-9 h-9 rounded-full bg-[#1E293B] flex items-center justify-center shrink-0">
+                                <Users className="w-4 h-4 text-[#FF4D6D]" />
+                              </div>
+                            )}
+                            <div className="flex-1 min-w-0">
+                              <div className="text-[13px] font-semibold text-[#F8FAFC] truncate">
+                                {ch.title}
+                              </div>
+                              <div className="text-[11px] text-[#94A3B8] truncate">
+                                {subtitle || 'YouTube Channel'}
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-1 text-[11px] font-medium text-[#FF4D6D] shrink-0">
+                              <span>Videos</span>
+                              <ChevronRight className="w-4 h-4" />
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {/* Video Results / Channel Videos */}
+                <div className="divide-y divide-[#1E293B]">
+                  {queue.map((item) => {
+                    const isSelected = item.videoId === activeVideoId;
+                    const canOpenChannel =
+                      !activeChannel &&
+                      Boolean(item.channelUrl || item.channelId);
+                    const hasBrokenThumb = Boolean(brokenThumbs[item.videoId]);
+                    const thumbUrl = `https://i.ytimg.com/vi/${encodeURIComponent(
+                      item.videoId,
+                    )}/mqdefault.jpg`;
+
+                    return (
+                      <div
+                        key={item.videoId}
+                        className={`flex items-center gap-2 pr-2 transition-colors ${
+                          isSelected
+                            ? 'bg-[#FF0033]/10'
+                            : 'hover:bg-[#131923]'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => selectVideo(item)}
+                          className="flex-1 min-w-0 flex items-center gap-3 pl-3 pr-2 py-2 text-left cursor-pointer"
+                        >
+                          <div
+                            className={`relative ${
+                              mini ? 'w-20' : 'w-24'
+                            } aspect-video rounded-lg overflow-hidden bg-[#131923] border shrink-0 flex items-center justify-center ${
+                              isSelected
+                                ? 'border-[#FF0033]'
+                                : 'border-[#1E293B]'
+                            }`}
+                          >
+                            {!hasBrokenThumb ? (
+                              <img
+                                src={thumbUrl}
+                                alt={item.title}
+                                loading="lazy"
+                                referrerPolicy="no-referrer"
+                                onError={() =>
+                                  setBrokenThumbs((prev) => ({
+                                    ...prev,
+                                    [item.videoId]: true,
+                                  }))
+                                }
+                                className="w-full h-full object-cover"
+                              />
+                            ) : isSelected ? (
+                              <Play className="w-5 h-5 text-[#FF4D6D]" />
+                            ) : (
+                              <Tv className="w-5 h-5 text-[#94A3B8]" />
+                            )}
+
+                            {isSelected && !hasBrokenThumb && (
+                              <div className="absolute inset-0 bg-black/45 flex items-center justify-center">
+                                <Play className="w-4 h-4 text-[#FF4D6D] fill-[#FF4D6D]" />
+                              </div>
+                            )}
+
+                            {item.durationLabel && (
+                              <span className="absolute bottom-1 right-1 px-1 py-0.5 rounded bg-black/80 text-[10px] leading-none font-medium text-[#F8FAFC]">
+                                {item.durationLabel}
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="flex-1 min-w-0">
+                            <div
+                              className={`text-[13px] leading-snug line-clamp-2 text-[#F1F5F9] ${
+                                isSelected ? 'font-semibold' : 'font-medium'
+                              }`}
+                            >
+                              {item.title}
+                            </div>
+                            <div className="mt-0.5 text-[11px] text-[#94A3B8] truncate">
+                              {item.channel}
+                            </div>
+                          </div>
+                        </button>
+
+                        {canOpenChannel && (
+                          <button
+                            type="button"
+                            title={`Open ${item.channel} channel`}
+                            onClick={() =>
+                              openChannel({
+                                channelId: item.channelId,
+                                channelUrl: item.channelUrl,
+                                title: item.channel,
+                              })
+                            }
+                            className="px-2 py-1 text-[11px] font-medium text-[#94A3B8] hover:text-[#F8FAFC] hover:bg-[#1E293B] rounded-lg shrink-0 cursor-pointer"
+                          >
+                            Channel
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
               </div>
             )}
           </div>
