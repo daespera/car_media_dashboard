@@ -58,6 +58,9 @@ jobs:
       - name: Patch plugin compatibility
         run: |
           find "${PUB_CACHE:-$HOME/.pub-cache}" -name "build.gradle*" -type f -exec sed -i "s/proguard-android\.txt/proguard-android-optimize.txt/g" {} + || true
+          if [ -f myapp/android/settings.gradle ]; then
+            sed -i -E 's/(id[[:space:]]+["'\'']org\.jetbrains\.kotlin\.android["'\''][[:space:]]+version[[:space:]]+["'\''])[^"'\'']+/\12.1.20/' myapp/android/settings.gradle
+          fi
           if [ -f myapp/lib/app_state.dart ]; then
             sed -i "s|import '\.\./services/api_key_manager\.dart';|import 'services/api_key_manager.dart';|g" myapp/lib/app_state.dart
           fi
