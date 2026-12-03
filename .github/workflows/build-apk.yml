@@ -65,6 +65,45 @@ jobs:
             sed -i "s|import '\.\./services/api_key_manager\.dart';|import 'services/api_key_manager.dart';|g" myapp/lib/app_state.dart
           fi
 
+      - name: Configure Gradle Maven mirror
+        run: |
+          mkdir -p "$HOME/.gradle/init.d"
+          cat << 'EOF' > "$HOME/.gradle/init.d/maven-mirror.gradle"
+          import org.gradle.api.artifacts.repositories.MavenArtifactRepository
+
+          def mirrorUrl = "https://maven-central.storage-download.googleapis.com/maven2/"
+
+          gradle.allprojects { proj ->
+              proj.buildscript.repositories.all { repo ->
+                  if (repo instanceof MavenArtifactRepository) {
+                      def u = repo.url.toString()
+                      if (u.contains("repo.maven.apache.org") || u.contains("repo1.maven.org")) {
+                          repo.setUrl(mirrorUrl)
+                      }
+                  }
+              }
+              proj.repositories.all { repo ->
+                  if (repo instanceof MavenArtifactRepository) {
+                      def u = repo.url.toString()
+                      if (u.contains("repo.maven.apache.org") || u.contains("repo1.maven.org")) {
+                          repo.setUrl(mirrorUrl)
+                      }
+                  }
+              }
+          }
+
+          gradle.settingsEvaluated { settings ->
+              settings.pluginManagement.repositories.all { repo ->
+                  if (repo instanceof MavenArtifactRepository) {
+                      def u = repo.url.toString()
+                      if (u.contains("repo.maven.apache.org") || u.contains("repo1.maven.org")) {
+                          repo.setUrl(mirrorUrl)
+                      }
+                  }
+              }
+          }
+          EOF
+
       - name: Build Android APK
         working-directory: myapp
         run: flutter build apk --release --no-shrink
