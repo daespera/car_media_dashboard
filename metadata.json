@@ -1,0 +1,5 @@
+{
+  "name": "Nav+Media",
+  "description": "Split-screen car navigation and media dashboard with Google Maps, Spotify, YouTube, and VLC media player.",
+  "requestFramePermissions": []
+}
