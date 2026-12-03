@@ -142,7 +142,7 @@ export const SettingsPage: React.FC = () => {
                   title: 'How to get a Google Maps API Key',
                   steps: [
                     'Open Google Cloud Console and select or create a billing-enabled project.',
-                    'Enable "Maps JavaScript API" under APIs & Services > Library.',
+                    'Enable "Maps JavaScript API", "Places API (New)", and "Routes API" under APIs & Services > Library.',
                     'Go to APIs & Services > Credentials > Create Credentials > API Key, then paste it here.',
                   ],
                   docsUrl:
