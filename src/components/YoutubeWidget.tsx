@@ -60,6 +60,7 @@ export const YoutubeWidget: React.FC<{ mini: boolean }> = ({ mini }) => {
     channels: YouTubeChannelSummary[];
   } | null>(null);
   const [brokenThumbs, setBrokenThumbs] = useState<Record<string, boolean>>({});
+  const [searchError, setSearchError] = useState<string | null>(null);
 
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const isPlayingRef = useRef(false);
@@ -238,18 +239,27 @@ export const YoutubeWidget: React.FC<{ mini: boolean }> = ({ mini }) => {
 
     setSearchViewOpen(true);
     setIsSearching(true);
+    setSearchError(null);
     setLoadingLabel('Searching YouTube...');
-    const { videos, channels: matchedChannels } = await YouTubeService.searchAll({
+    const {
+      videos,
+      channels: matchedChannels,
+      errorMessage,
+    } = await YouTubeService.searchAll({
       query: raw,
       apiKey: youtubeApiKey,
     });
     setIsSearching(false);
 
     if (videos.length === 0 && matchedChannels.length === 0) {
-      showToast(`No YouTube results found for "${raw}"`);
+      if (errorMessage) {
+        setSearchError(errorMessage);
+      }
+      showToast(errorMessage || `No YouTube results found for "${raw}"`);
       return;
     }
 
+    setSearchError(null);
     setActiveChannel(null);
     setPreviousSearchState(null);
     setChannels(matchedChannels);
@@ -576,6 +586,21 @@ export const YoutubeWidget: React.FC<{ mini: boolean }> = ({ mini }) => {
               </div>
             ) : (
               <div>
+                {searchError && (
+                  <div className="mx-3 mt-1 mb-2 p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 flex items-center justify-between gap-2">
+                    <p className="text-xs text-amber-200 leading-snug">
+                      {searchError}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => setShowKeyBar(true)}
+                      className="px-2.5 py-1 rounded-lg bg-[#FF0033] text-white text-[11px] font-semibold shrink-0 cursor-pointer"
+                    >
+                      Add API Key
+                    </button>
+                  </div>
+                )}
+
                 {/* Active Channel Header */}
                 {activeChannel && (
                   <div className="sticky top-0 z-10 flex items-center gap-2.5 px-3 py-2 bg-[#131923] border-b border-[#1E293B]">

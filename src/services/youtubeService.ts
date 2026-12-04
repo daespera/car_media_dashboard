@@ -1,20 +1,15 @@
-export interface YouTubeVideoSummary {
-  videoId: string;
-  title: string;
-  channel: string;
-  durationLabel: string;
-  channelId?: string;
-  channelUrl?: string;
-}
+import { Capacitor, CapacitorHttp } from '@capacitor/core';
+import {
+  normalizeYouTubeChannelPath,
+  parseYouTubeChannelHtml,
+  parseYouTubeSearchData,
+  parseYouTubeSearchHtml,
+  YOUTUBE_DESKTOP_HEADERS,
+  YouTubeChannelSummary,
+  YouTubeVideoSummary,
+} from './youtubeHtmlParser';
 
-export interface YouTubeChannelSummary {
-  channelId: string;
-  title: string;
-  handle: string;
-  subscriberCount: string;
-  channelUrl: string;
-  avatarUrl?: string;
-}
+export type { YouTubeChannelSummary, YouTubeVideoSummary };
 
 export const STARTER_VIDEOS: YouTubeVideoSummary[] = [
   {
@@ -58,6 +53,69 @@ function decodeHtmlEntities(input: string): string {
     .replace(/&#39;/g, "'")
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>');
+}
+
+async function searchYouTubeNative(query: string): Promise<{
+  videos: YouTubeVideoSummary[];
+  channels: YouTubeChannelSummary[];
+}> {
+  try {
+    const url = new URL('https://www.youtube.com/results');
+    url.searchParams.set('search_query', query);
+    url.searchParams.set('hl', 'en');
+
+    const res = await CapacitorHttp.get({
+      url: url.toString(),
+      headers: YOUTUBE_DESKTOP_HEADERS,
+      responseType: 'text',
+    });
+
+    if (res.status >= 200 && res.status < 300) {
+      const html =
+        typeof res.data === 'string' ? res.data : JSON.stringify(res.data ?? '');
+      const parsed = parseYouTubeSearchHtml(html);
+      if (parsed.results.length > 0 || parsed.channels.length > 0) {
+        return { videos: parsed.results, channels: parsed.channels };
+      }
+    }
+  } catch {
+    // Fall through to Innertube search endpoint
+  }
+
+  try {
+    const innertubeRes = await CapacitorHttp.post({
+      url: 'https://www.youtube.com/youtubei/v1/search?prettyPrint=false',
+      headers: {
+        ...YOUTUBE_DESKTOP_HEADERS,
+        'Content-Type': 'application/json',
+        Origin: 'https://www.youtube.com',
+        Referer: 'https://www.youtube.com/',
+      },
+      data: {
+        context: {
+          client: {
+            clientName: 'WEB',
+            clientVersion: '2.20250101.00.00',
+            hl: 'en',
+          },
+        },
+        query,
+      },
+    });
+
+    if (innertubeRes.status >= 200 && innertubeRes.status < 300) {
+      const parsedData =
+        typeof innertubeRes.data === 'string'
+          ? JSON.parse(innertubeRes.data)
+          : innertubeRes.data;
+      const parsed = parseYouTubeSearchData(parsedData);
+      return { videos: parsed.results, channels: parsed.channels };
+    }
+  } catch {
+    // Ignore native search fallback error
+  }
+
+  return { videos: [], channels: [] };
 }
 
 export const YouTubeService = {
@@ -164,11 +222,15 @@ export const YouTubeService = {
   }): Promise<{
     videos: YouTubeVideoSummary[];
     channels: YouTubeChannelSummary[];
+    errorReason?: 'needs_api_key' | 'api_key_error';
+    errorMessage?: string;
   }> {
     const trimmedQuery = params.query.trim();
     if (!trimmedQuery) return { videos: [], channels: [] };
 
     const trimmedKey = (params.apiKey ?? '').trim();
+    let apiKeyErrorMessage = '';
+
     if (trimmedKey) {
       try {
         const url = new URL('https://www.googleapis.com/youtube/v3/search');
@@ -228,17 +290,46 @@ export const YouTubeService = {
           if (videos.length > 0 || channels.length > 0) {
             return { videos, channels };
           }
+        } else {
+          try {
+            const errJson = (await response.json()) as {
+              error?: { message?: string };
+            };
+            apiKeyErrorMessage =
+              errJson.error?.message || `YouTube API error (${response.status})`;
+          } catch {
+            apiKeyErrorMessage = `YouTube API error (${response.status})`;
+          }
         }
       } catch {
-        // Fall back to server proxy YouTube search below
+        apiKeyErrorMessage = 'Could not reach YouTube Data API';
       }
     }
 
+    // Native Capacitor Android/iOS: fetch YouTube directly via native HTTP (no local Express server needed)
+    if (Capacitor.isNativePlatform()) {
+      const nativeResult = await searchYouTubeNative(trimmedQuery);
+      if (nativeResult.videos.length > 0 || nativeResult.channels.length > 0) {
+        return nativeResult;
+      }
+    }
+
+    // Web with Express backend (/api/youtube/search)
     try {
       const response = await fetch(
         `/api/youtube/search?q=${encodeURIComponent(trimmedQuery)}`,
       );
-      if (!response.ok) return { videos: [], channels: [] };
+      const contentType = response.headers.get('content-type') || '';
+      if (!response.ok || !contentType.includes('application/json')) {
+        return {
+          videos: [],
+          channels: [],
+          errorReason: apiKeyErrorMessage ? 'api_key_error' : 'needs_api_key',
+          errorMessage:
+            apiKeyErrorMessage ||
+            'Static hosting has no search backend. Add a free YouTube Data API v3 key to search here.',
+        };
+      }
       const data = (await response.json()) as {
         results?: YouTubeVideoSummary[];
         channels?: YouTubeChannelSummary[];
@@ -248,7 +339,14 @@ export const YouTubeService = {
         channels: data.channels ?? [],
       };
     } catch {
-      return { videos: [], channels: [] };
+      return {
+        videos: [],
+        channels: [],
+        errorReason: apiKeyErrorMessage ? 'api_key_error' : 'needs_api_key',
+        errorMessage:
+          apiKeyErrorMessage ||
+          'Built-in search server unavailable here. Add a free YouTube Data API v3 key to search.',
+      };
     }
   },
 
@@ -344,7 +442,40 @@ export const YouTubeService = {
           }
         }
       } catch {
-        // Fall back to server proxy channel fetch below
+        // Fall back to native / server channel fetch below
+      }
+    }
+
+    if (Capacitor.isNativePlatform()) {
+      const basePath = normalizeYouTubeChannelPath({
+        channelUrl: params.channelUrl,
+        channelId: rawChannelId,
+      });
+      if (basePath) {
+        try {
+          const targetUrl = new URL(`https://www.youtube.com${basePath}/videos`);
+          targetUrl.searchParams.set('hl', 'en');
+          const res = await CapacitorHttp.get({
+            url: targetUrl.toString(),
+            headers: YOUTUBE_DESKTOP_HEADERS,
+            responseType: 'text',
+          });
+          if (res.status >= 200 && res.status < 300) {
+            const html =
+              typeof res.data === 'string' ? res.data : JSON.stringify(res.data ?? '');
+            const parsed = parseYouTubeChannelHtml(html, basePath, rawChannelId);
+            if (parsed.results.length > 0) {
+              return {
+                channelTitle: parsed.channelTitle || params.title || 'Channel',
+                channelId: parsed.channelId ?? (rawChannelId || undefined),
+                channelUrl: parsed.channelUrl,
+                videos: parsed.results,
+              };
+            }
+          }
+        } catch {
+          // Fall through
+        }
       }
     }
 
@@ -353,7 +484,8 @@ export const YouTubeService = {
       if (params.channelUrl) qs.set('url', params.channelUrl);
       if (rawChannelId) qs.set('id', rawChannelId);
       const response = await fetch(`/api/youtube/channel?${qs.toString()}`);
-      if (!response.ok) {
+      const contentType = response.headers.get('content-type') || '';
+      if (!response.ok || !contentType.includes('application/json')) {
         return {
           channelTitle: params.title ?? '',
           channelId: rawChannelId || undefined,
