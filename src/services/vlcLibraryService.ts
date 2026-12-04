@@ -11,9 +11,11 @@ export interface StorageVolumeInfo {
 }
 
 export interface VlcMediaEntry {
+  id: string;
   title: string;
   path: string;
   folderName: string;
+  relativeFolderPath: string;
   extension: string;
   volumeId: string;
   volumeLabel: string;
@@ -27,6 +29,11 @@ export interface VlcLibrarySnapshot {
   items: VlcMediaEntry[];
   hasMediaPermission: boolean;
   hasAllFilesAccess: boolean;
+}
+
+export interface ScannedFileItem {
+  file: File;
+  relativePath: string;
 }
 
 const VIDEO_EXTENSIONS = new Set([
@@ -53,6 +60,7 @@ const AUDIO_EXTENSIONS = new Set([
   '.ogg',
   '.opus',
   '.wma',
+  '.alac',
 ]);
 
 const HANDLE_DB_NAME = 'nav_media_vlc_db';
@@ -116,11 +124,15 @@ export async function loadMusicDirectoryHandle(): Promise<FileSystemDirectoryHan
 
 export async function collectFilesFromDirectoryHandle(
   dirHandle: FileSystemDirectoryHandle,
-  maxDepth = 3,
-): Promise<File[]> {
-  const collected: File[] = [];
+  maxDepth = 4,
+): Promise<ScannedFileItem[]> {
+  const collected: ScannedFileItem[] = [];
 
-  const walk = async (handle: FileSystemDirectoryHandle, depth: number) => {
+  const walk = async (
+    handle: FileSystemDirectoryHandle,
+    prefix: string,
+    depth: number,
+  ) => {
     if (depth > maxDepth) return;
     const iterable = (
       handle as unknown as {
@@ -128,16 +140,17 @@ export async function collectFilesFromDirectoryHandle(
       }
     ).values();
     for await (const entry of iterable) {
+      const relPath = prefix ? `${prefix}/${entry.name}` : entry.name;
       if (entry.kind === 'file') {
         const file = await (entry as FileSystemFileHandle).getFile();
-        collected.push(file);
+        collected.push({ file, relativePath: relPath });
       } else if (entry.kind === 'directory') {
-        await walk(entry as FileSystemDirectoryHandle, depth + 1);
+        await walk(entry as FileSystemDirectoryHandle, relPath, depth + 1);
       }
     }
   };
 
-  await walk(dirHandle, 0);
+  await walk(dirHandle, '', 0);
   return collected;
 }
 
@@ -149,6 +162,30 @@ export function formatMediaSize(sizeBytes: number): string {
   if (sizeBytes >= gb) return `${(sizeBytes / gb).toFixed(1)} GB`;
   if (sizeBytes >= mb) return `${(sizeBytes / mb).toFixed(1)} MB`;
   return `${Math.round(sizeBytes / kb)} KB`;
+}
+
+function normalizeScannedFiles(
+  files: FileList | File[] | ScannedFileItem[],
+): ScannedFileItem[] {
+  if (!Array.isArray(files)) {
+    return Array.from(files).map((file) => ({
+      file,
+      relativePath:
+        (file as File & { webkitRelativePath?: string }).webkitRelativePath ||
+        file.name,
+    }));
+  }
+  if (files.length === 0) return [];
+  const first = files[0];
+  if ('file' in first && first.file instanceof File) {
+    return files as ScannedFileItem[];
+  }
+  return (files as File[]).map((file) => ({
+    file,
+    relativePath:
+      (file as File & { webkitRelativePath?: string }).webkitRelativePath ||
+      file.name,
+  }));
 }
 
 export const VlcLibraryService = {
@@ -172,12 +209,14 @@ export const VlcLibraryService = {
 
   createDefaultSnapshot(): VlcLibrarySnapshot {
     const defaultEntry: VlcMediaEntry = {
+      id: 'sample_big_buck_bunny',
       title: 'BigBuckBunny',
       path: DEFAULT_SAMPLE_VLC_MEDIA,
-      folderName: 'Music (Sample)',
+      folderName: 'Sample Video',
+      relativeFolderPath: '',
       extension: 'MP4',
-      volumeId: 'internal_music',
-      volumeLabel: 'Local Music',
+      volumeId: 'sample_videos',
+      volumeLabel: 'Sample Media',
       isExternalDrive: false,
       isAudio: false,
       sizeBytes: 0,
@@ -190,7 +229,7 @@ export const VlcLibraryService = {
           label: 'Local Music',
           rootPath: DEFAULT_VLC_MUSIC_FOLDER,
           isExternalDrive: false,
-          itemCount: 1,
+          itemCount: 0,
         },
       ],
       items: [defaultEntry],
@@ -200,15 +239,15 @@ export const VlcLibraryService = {
   },
 
   buildSnapshotFromFileList(
-    files: FileList | File[],
+    files: FileList | File[] | ScannedFileItem[],
     options: {
       isExternalDrive?: boolean;
       volumeLabel?: string;
       rootPath?: string;
+      existingSnapshot?: VlcLibrarySnapshot;
     } = {},
   ): VlcLibrarySnapshot {
     const isExternalDrive = options.isExternalDrive ?? false;
-    const baseSnapshot = this.createDefaultSnapshot();
     const volumeId = isExternalDrive ? 'ext_browser_drive' : 'internal_music';
     const volumeLabel =
       options.volumeLabel ||
@@ -217,30 +256,56 @@ export const VlcLibraryService = {
       options.rootPath ||
       (isExternalDrive ? volumeLabel : DEFAULT_VLC_MUSIC_FOLDER);
 
+    const normalized = normalizeScannedFiles(files);
     const pickedItems: VlcMediaEntry[] = [];
 
-    for (const file of Array.from(files)) {
-      if (!this.isSupportedMediaPath(file.name)) continue;
+    for (const { file, relativePath } of normalized) {
+      const mimeType = (file.type || '').toLowerCase();
+      const hasAudioMime = mimeType.startsWith('audio/');
+      const hasVideoMime = mimeType.startsWith('video/');
+      if (
+        !this.isSupportedMediaPath(file.name) &&
+        !hasAudioMime &&
+        !hasVideoMime
+      ) {
+        continue;
+      }
       const dotIdx = file.name.lastIndexOf('.');
+      const mimeSub = mimeType.includes('/') ? mimeType.split('/')[1] : '';
       const ext =
-        dotIdx > 0 ? file.name.slice(dotIdx + 1).toUpperCase() : 'MEDIA';
+        dotIdx > 0
+          ? file.name.slice(dotIdx + 1).toUpperCase()
+          : mimeSub
+            ? mimeSub.toUpperCase()
+            : 'MEDIA';
       const title = dotIdx > 0 ? file.name.slice(0, dotIdx) : file.name;
-      const relative = (file as File & { webkitRelativePath?: string })
-        .webkitRelativePath;
-      const parts = relative ? relative.split('/') : [];
+      const isAudio =
+        dotIdx > 0 ? this.isAudioExtension(ext) : hasAudioMime && !hasVideoMime;
+
+      const cleanParts = relativePath
+        .split('/')
+        .map((p) => p.trim())
+        .filter(Boolean);
+      // Drop filename at the end; if top-level picked folder exists when >2 segments, keep subfolder hierarchy
+      const dirParts = cleanParts.slice(0, -1);
+      const relativeFolderPath =
+        dirParts.length > 1 ? dirParts.slice(1).join('/') : dirParts.join('/');
       const folderName =
-        parts.length >= 2 ? parts[parts.length - 2] : volumeLabel;
+        dirParts.length > 0 ? dirParts[dirParts.length - 1] : volumeLabel;
+
       const objectUrl = URL.createObjectURL(file);
 
       pickedItems.push({
+        id: `${volumeId}_${file.name}_${file.size}_${pickedItems.length}`,
         title,
         path: objectUrl,
         folderName,
+        relativeFolderPath,
         extension: ext,
         volumeId,
         volumeLabel,
         isExternalDrive,
-        isAudio: this.isAudioExtension(ext),
+        isAudio,
         sizeBytes: file.size,
       });
     }
@@ -249,39 +314,53 @@ export const VlcLibraryService = {
       a.title.toLowerCase().localeCompare(b.title.toLowerCase()),
     );
 
-    const volumes = isExternalDrive
-      ? [
-          ...baseSnapshot.volumes,
-          ...(pickedItems.length > 0
-            ? [
-                {
-                  id: volumeId,
-                  label: volumeLabel,
-                  rootPath,
-                  isExternalDrive: true,
-                  itemCount: pickedItems.length,
-                },
-              ]
-            : []),
-        ]
-      : [
-          {
-            id: volumeId,
-            label: volumeLabel,
-            rootPath,
-            isExternalDrive: false,
-            itemCount: pickedItems.length,
-          },
-        ];
+    const prev = options.existingSnapshot ?? this.createDefaultSnapshot();
+    // Preserve items from other volumes, drop sample entry once user loads real media
+    const preservedOtherItems = prev.items.filter((item) => {
+      if (item.volumeId === volumeId) return false;
+      if (pickedItems.length > 0 && item.id === 'sample_big_buck_bunny') {
+        return false;
+      }
+      return true;
+    });
 
-    const items =
+    // Revoke old blob URLs for the volume being replaced
+    if (pickedItems.length > 0) {
+      for (const oldItem of prev.items) {
+        if (
+          oldItem.volumeId === volumeId &&
+          oldItem.path.startsWith('blob:')
+        ) {
+          try {
+            URL.revokeObjectURL(oldItem.path);
+          } catch {
+            // Ignore revoke failures
+          }
+        }
+      }
+    }
+
+    const mergedItems =
       pickedItems.length > 0
-        ? pickedItems
-        : baseSnapshot.items;
+        ? [...pickedItems, ...preservedOtherItems]
+        : prev.items;
+
+    const otherVolumes = prev.volumes.filter((v) => v.id !== volumeId);
+    const updatedVolume: StorageVolumeInfo = {
+      id: volumeId,
+      label: volumeLabel,
+      rootPath,
+      isExternalDrive,
+      itemCount: pickedItems.length,
+    };
+
+    const volumes = isExternalDrive
+      ? [...otherVolumes, updatedVolume]
+      : [updatedVolume, ...otherVolumes];
 
     return {
       volumes,
-      items,
+      items: mergedItems,
       hasMediaPermission: true,
       hasAllFilesAccess: true,
     };
