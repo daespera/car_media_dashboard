@@ -45,6 +45,8 @@ jobs:
             npx cap add android
           fi
           npx cap sync android
+          mkdir -p android/app/src/main/java/com/navmedia/dashboard
+          cp native-android/*.java android/app/src/main/java/com/navmedia/dashboard/
           node -e '
             const fs = require("fs");
             const p = "android/app/src/main/AndroidManifest.xml";

@@ -40,6 +40,12 @@ import {
 import { useAppState } from '../context/AppStateContext';
 import { DEFAULT_SAMPLE_VLC_MEDIA } from '../services/apiKeyManager';
 import {
+  hasNativeMediaFolderPlugin,
+  loadSavedNativeAndroidFolder,
+  pickNativeAndroidFolder,
+  scanNativeAndroidDeviceMedia,
+} from '../services/androidMediaFolderPlugin';
+import {
   collectFilesFromDirectoryHandle,
   DEFAULT_VLC_MUSIC_FOLDER,
   formatMediaSize,
@@ -191,6 +197,9 @@ export const VlcWidget: React.FC<{ mini: boolean }> = ({ mini }) => {
   const autoPlayNextRef = useRef(false);
   const vlcMediaSourceRef = useRef(vlcMediaSource);
   vlcMediaSourceRef.current = vlcMediaSource;
+  const librarySnapshotRef = useRef(librarySnapshot);
+  librarySnapshotRef.current = librarySnapshot;
+  const nativeAndroidAvailable = hasNativeMediaFolderPlugin();
 
   // Apply non-standard directory attributes cleanly for TypeScript strictness
   useEffect(() => {
@@ -229,10 +238,56 @@ export const VlcWidget: React.FC<{ mini: boolean }> = ({ mini }) => {
     [setVlcMediaSource],
   );
 
-  // Restore previously granted local Music folder automatically on desktop Chrome/Edge if already permitted
+  // Restore previously granted folder automatically on mount (native Android SAF or desktop directory handle)
   useEffect(() => {
     let cancelled = false;
     const restoreSavedMusicFolder = async () => {
+      if (hasNativeMediaFolderPlugin()) {
+        setIsScanning(true);
+        try {
+          const musicRes = await loadSavedNativeAndroidFolder('music');
+          if (!cancelled && musicRes.found && musicRes.items.length > 0) {
+            const snapshot = VlcLibraryService.buildSnapshotFromNativeItems(
+              musicRes.items,
+              {
+                isExternalDrive: false,
+                volumeLabel: musicRes.folderName || 'Local Music',
+                rootPath: musicRes.folderUri || DEFAULT_VLC_MUSIC_FOLDER,
+                existingSnapshot: librarySnapshotRef.current,
+              },
+            );
+            applyScannedSnapshot(snapshot, {
+              isLocalMusic: true,
+              autoCueFirst: true,
+            });
+          }
+
+          const extRes = await loadSavedNativeAndroidFolder('external');
+          if (!cancelled && extRes.found && extRes.items.length > 0) {
+            const snapshot = VlcLibraryService.buildSnapshotFromNativeItems(
+              extRes.items,
+              {
+                isExternalDrive: true,
+                volumeLabel: extRes.folderName
+                  ? `Drive (${extRes.folderName})`
+                  : 'External Drive',
+                rootPath: extRes.folderUri || 'External Drive',
+                existingSnapshot: librarySnapshotRef.current,
+              },
+            );
+            applyScannedSnapshot(snapshot, {
+              isLocalMusic: false,
+              autoCueFirst: false,
+            });
+          }
+        } catch {
+          // Ignore restore errors on startup
+        } finally {
+          if (!cancelled) setIsScanning(false);
+        }
+        return;
+      }
+
       const handle =
         (await loadMusicDirectoryHandle()) as DirectoryHandleWithPermission | null;
       if (!handle || cancelled) return;
@@ -494,13 +549,56 @@ export const VlcWidget: React.FC<{ mini: boolean }> = ({ mini }) => {
       return;
     }
 
-    const isAndroid =
+    // Native Android APK: launch real Android folder tree chooser (ACTION_OPEN_DOCUMENT_TREE)
+    if (hasNativeMediaFolderPlugin()) {
+      void (async () => {
+        setIsScanning(true);
+        try {
+          const result = await pickNativeAndroidFolder(mode);
+          const snapshot = VlcLibraryService.buildSnapshotFromNativeItems(
+            result.items,
+            {
+              isExternalDrive: mode === 'external',
+              volumeLabel:
+                mode === 'music'
+                  ? result.folderName || 'Local Music'
+                  : `Drive (${result.folderName || 'USB'})`,
+              rootPath: result.folderUri || result.folderName,
+              existingSnapshot: librarySnapshotRef.current,
+            },
+          );
+          if (result.items.length === 0) {
+            showToast(
+              `No audio or video files found inside "${result.folderName}"`,
+            );
+            return;
+          }
+          applyScannedSnapshot(snapshot, {
+            isLocalMusic: mode === 'music',
+            autoCueFirst: true,
+          });
+          const hasAudio = result.items.some((i) => i.isAudio);
+          setLibrarySection(hasAudio ? 'audio' : 'video');
+          showToast(
+            `Loaded ${result.items.length} file${result.items.length === 1 ? '' : 's'} from ${result.folderName}`,
+          );
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : '';
+          if (!/cancel/i.test(msg)) {
+            showToast('Could not open folder; try Select Music Files instead');
+          }
+        } finally {
+          setIsScanning(false);
+        }
+      })();
+      return;
+    }
+
+    const isAndroidBrowser =
       isNative ||
       (typeof navigator !== 'undefined' && /android/i.test(navigator.userAgent));
 
-    // Android System WebView does not support webkitdirectory or showDirectoryPicker;
-    // synchronously launch the native multi-file document picker instead.
-    if (isAndroid) {
+    if (isAndroidBrowser) {
       const input = fileInputRef.current;
       if (input) {
         input.value = '';
@@ -519,6 +617,48 @@ export const VlcWidget: React.FC<{ mini: boolean }> = ({ mini }) => {
       return;
     }
     fileInputRef.current?.click();
+  };
+
+  const handleScanDeviceMusic = async () => {
+    if (!hasNativeMediaFolderPlugin()) {
+      openFolderPicker('music');
+      return;
+    }
+    setIsScanning(true);
+    try {
+      const result = await scanNativeAndroidDeviceMedia();
+      if (result.items.length === 0) {
+        showToast('No audio or video files found in Android MediaStore');
+        return;
+      }
+      const snapshot = VlcLibraryService.buildSnapshotFromNativeItems(
+        result.items,
+        {
+          isExternalDrive: false,
+          volumeLabel: 'Device Media',
+          rootPath: DEFAULT_VLC_MUSIC_FOLDER,
+          existingSnapshot: librarySnapshotRef.current,
+        },
+      );
+      applyScannedSnapshot(snapshot, {
+        isLocalMusic: true,
+        autoCueFirst: true,
+      });
+      const hasAudio = result.items.some((i) => i.isAudio);
+      setLibrarySection(hasAudio ? 'audio' : 'video');
+      showToast(
+        `Scanned ${result.items.length} media file${result.items.length === 1 ? '' : 's'} on device`,
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      showToast(
+        /denied/i.test(msg)
+          ? 'Media permission denied — use Pick Music Folder instead'
+          : 'Unable to scan device media',
+      );
+    } finally {
+      setIsScanning(false);
+    }
   };
 
   const handleSavedFolderReopen = async () => {
@@ -1021,23 +1161,47 @@ export const VlcWidget: React.FC<{ mini: boolean }> = ({ mini }) => {
                   )}
 
                   <div className="ml-auto flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => openFilesPicker('music')}
-                      className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#F97316] hover:bg-[#EA580C] text-[#0B0F17] text-[11px] font-semibold cursor-pointer"
-                    >
-                      <Music className="w-3 h-3" />
-                      <span>Select Music</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => openFolderPicker('music')}
-                      title="Pick entire music folder"
-                      className="flex items-center gap-1 px-2 py-1 rounded-lg bg-[#131923] border border-white/12 text-[#CBD5E1] hover:text-white text-[11px] font-medium cursor-pointer"
-                    >
-                      <FolderOpen className="w-3 h-3 text-[#F97316]" />
-                      {!mini && <span>Folder</span>}
-                    </button>
+                    {nativeAndroidAvailable ? (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => openFolderPicker('music')}
+                          className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#F97316] hover:bg-[#EA580C] text-[#0B0F17] text-[11px] font-semibold cursor-pointer"
+                        >
+                          <FolderOpen className="w-3 h-3" />
+                          <span>Pick Folder</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => openFilesPicker('music')}
+                          title="Select individual audio files"
+                          className="flex items-center gap-1 px-2 py-1 rounded-lg bg-[#131923] border border-white/12 text-[#CBD5E1] hover:text-white text-[11px] font-medium cursor-pointer"
+                        >
+                          <Music className="w-3 h-3 text-[#F97316]" />
+                          {!mini && <span>Files</span>}
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => openFilesPicker('music')}
+                          className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#F97316] hover:bg-[#EA580C] text-[#0B0F17] text-[11px] font-semibold cursor-pointer"
+                        >
+                          <Music className="w-3 h-3" />
+                          <span>Select Music</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => openFolderPicker('music')}
+                          title="Pick entire music folder"
+                          className="flex items-center gap-1 px-2 py-1 rounded-lg bg-[#131923] border border-white/12 text-[#CBD5E1] hover:text-white text-[11px] font-medium cursor-pointer"
+                        >
+                          <FolderOpen className="w-3 h-3 text-[#F97316]" />
+                          {!mini && <span>Folder</span>}
+                        </button>
+                      </>
+                    )}
                   </div>
                 </div>
 
@@ -1052,31 +1216,61 @@ export const VlcWidget: React.FC<{ mini: boolean }> = ({ mini }) => {
                         No audio tracks loaded yet
                       </p>
                       <p className="mt-1 text-[11px] text-[#94A3B8] max-w-xs">
-                        Tap Select Music to pick songs from your phone or USB drive, or choose Folder to scan subfolders.
+                        {nativeAndroidAvailable
+                          ? 'Pick an entire Music or USB folder, scan all device music automatically, or select individual songs.'
+                          : 'Tap Select Music to pick songs from your phone or USB drive, or choose Folder to scan subfolders.'}
                       </p>
                       <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => openFilesPicker('music')}
-                          className="px-3.5 py-1.5 rounded-lg bg-[#F97316] hover:bg-[#EA580C] text-[#0B0F17] text-xs font-semibold cursor-pointer"
-                        >
-                          Select Music Files
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => openFolderPicker('music')}
-                          className="px-3 py-1.5 rounded-lg bg-[#131923] border border-white/15 text-[#E2E8F0] hover:bg-white/5 text-xs font-medium cursor-pointer"
-                        >
-                          Pick Music Folder
-                        </button>
-                        {savedMusicHandle && (
-                          <button
-                            type="button"
-                            onClick={() => void handleSavedFolderReopen()}
-                            className="px-3 py-1.5 rounded-lg bg-[#131923] border border-[#38BDF8]/35 text-[#38BDF8] hover:bg-white/5 text-xs font-medium cursor-pointer"
-                          >
-                            Reopen Saved Folder
-                          </button>
+                        {nativeAndroidAvailable ? (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => openFolderPicker('music')}
+                              className="px-3.5 py-1.5 rounded-lg bg-[#F97316] hover:bg-[#EA580C] text-[#0B0F17] text-xs font-semibold cursor-pointer"
+                            >
+                              Pick Music Folder
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleScanDeviceMusic()}
+                              className="px-3 py-1.5 rounded-lg bg-[#131923] border border-[#38BDF8]/40 text-[#38BDF8] hover:bg-white/5 text-xs font-medium cursor-pointer"
+                            >
+                              Scan Device Music
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => openFilesPicker('music')}
+                              className="px-3 py-1.5 rounded-lg bg-[#131923] border border-white/15 text-[#E2E8F0] hover:bg-white/5 text-xs font-medium cursor-pointer"
+                            >
+                              Select Files
+                            </button>
+                          </>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => openFilesPicker('music')}
+                              className="px-3.5 py-1.5 rounded-lg bg-[#F97316] hover:bg-[#EA580C] text-[#0B0F17] text-xs font-semibold cursor-pointer"
+                            >
+                              Select Music Files
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => openFolderPicker('music')}
+                              className="px-3 py-1.5 rounded-lg bg-[#131923] border border-white/15 text-[#E2E8F0] hover:bg-white/5 text-xs font-medium cursor-pointer"
+                            >
+                              Pick Music Folder
+                            </button>
+                            {savedMusicHandle && (
+                              <button
+                                type="button"
+                                onClick={() => void handleSavedFolderReopen()}
+                                className="px-3 py-1.5 rounded-lg bg-[#131923] border border-[#38BDF8]/35 text-[#38BDF8] hover:bg-white/5 text-xs font-medium cursor-pointer"
+                              >
+                                Reopen Saved Folder
+                              </button>
+                            )}
+                          </>
                         )}
                       </div>
                     </div>
@@ -1259,6 +1453,8 @@ export const VlcWidget: React.FC<{ mini: boolean }> = ({ mini }) => {
                             if (localMusicVolume && localMusicVolume.itemCount > 0) {
                               setBrowseVolumeId('internal_music');
                               setBrowseFolderPath('');
+                            } else if (nativeAndroidAvailable) {
+                              openFolderPicker('music');
                             } else {
                               openFilesPicker('music');
                             }
@@ -1283,18 +1479,27 @@ export const VlcWidget: React.FC<{ mini: boolean }> = ({ mini }) => {
                       <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
                         <button
                           type="button"
-                          onClick={() => openFilesPicker('music')}
-                          className="px-2.5 py-1 rounded-lg bg-[#F97316] hover:bg-[#EA580C] text-[#0B0F17] text-[11px] font-semibold cursor-pointer"
-                        >
-                          Select Music
-                        </button>
-                        <button
-                          type="button"
                           onClick={() => openFolderPicker('music')}
-                          className="px-2.5 py-1 rounded-lg bg-white/5 border border-white/10 text-[#E2E8F0] hover:bg-white/10 text-[11px] font-medium cursor-pointer"
+                          className="px-2.5 py-1 rounded-lg bg-[#F97316] hover:bg-[#EA580C] text-[#0B0F17] text-[11px] font-semibold cursor-pointer"
                         >
                           Select Folder
                         </button>
+                        <button
+                          type="button"
+                          onClick={() => openFilesPicker('music')}
+                          className="px-2.5 py-1 rounded-lg bg-white/5 border border-white/10 text-[#E2E8F0] hover:bg-white/10 text-[11px] font-medium cursor-pointer"
+                        >
+                          Select Music
+                        </button>
+                        {nativeAndroidAvailable && (
+                          <button
+                            type="button"
+                            onClick={() => void handleScanDeviceMusic()}
+                            className="px-2.5 py-1 rounded-lg bg-white/5 border border-[#38BDF8]/30 text-[#38BDF8] hover:bg-white/10 text-[11px] font-medium cursor-pointer"
+                          >
+                            Scan Device
+                          </button>
+                        )}
                         {localMusicVolume && localMusicVolume.itemCount > 0 && (
                           <button
                             type="button"
@@ -1322,6 +1527,8 @@ export const VlcWidget: React.FC<{ mini: boolean }> = ({ mini }) => {
                             if (externalDrives.length > 0) {
                               setBrowseVolumeId('ext_browser_drive');
                               setBrowseFolderPath('');
+                            } else if (nativeAndroidAvailable) {
+                              openFolderPicker('external');
                             } else {
                               openFilesPicker('external');
                             }
@@ -1341,20 +1548,41 @@ export const VlcWidget: React.FC<{ mini: boolean }> = ({ mini }) => {
                         </button>
                       </div>
                       <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => openFilesPicker('external')}
-                          className="px-2.5 py-1 rounded-lg bg-[#38BDF8] hover:bg-[#0EA5E9] text-[#0B0F17] text-[11px] font-semibold cursor-pointer"
-                        >
-                          Select Drive Files
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => openFolderPicker('external')}
-                          className="px-2.5 py-1 rounded-lg bg-white/5 border border-white/10 text-[#E2E8F0] hover:bg-white/10 text-[11px] font-medium cursor-pointer"
-                        >
-                          Mount Drive Folder
-                        </button>
+                        {nativeAndroidAvailable ? (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => openFolderPicker('external')}
+                              className="px-2.5 py-1 rounded-lg bg-[#38BDF8] hover:bg-[#0EA5E9] text-[#0B0F17] text-[11px] font-semibold cursor-pointer"
+                            >
+                              Mount Drive Folder
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => openFilesPicker('external')}
+                              className="px-2.5 py-1 rounded-lg bg-white/5 border border-white/10 text-[#E2E8F0] hover:bg-white/10 text-[11px] font-medium cursor-pointer"
+                            >
+                              Select Files
+                            </button>
+                          </>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => openFilesPicker('external')}
+                              className="px-2.5 py-1 rounded-lg bg-[#38BDF8] hover:bg-[#0EA5E9] text-[#0B0F17] text-[11px] font-semibold cursor-pointer"
+                            >
+                              Select Drive Files
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => openFolderPicker('external')}
+                              className="px-2.5 py-1 rounded-lg bg-white/5 border border-white/10 text-[#E2E8F0] hover:bg-white/10 text-[11px] font-medium cursor-pointer"
+                            >
+                              Mount Drive Folder
+                            </button>
+                          </>
+                        )}
                         {externalDrives.length > 0 && (
                           <button
                             type="button"

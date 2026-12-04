@@ -1,4 +1,8 @@
 import { DEFAULT_SAMPLE_VLC_MEDIA } from './apiKeyManager';
+import {
+  NativeScannedMediaItem,
+  toWebViewPlayableUrl,
+} from './androidMediaFolderPlugin';
 
 export const DEFAULT_VLC_MUSIC_FOLDER = '/storage/emulated/0/Music';
 
@@ -352,6 +356,98 @@ export const VlcLibraryService = {
       rootPath,
       isExternalDrive,
       itemCount: pickedItems.length,
+    };
+
+    const volumes = isExternalDrive
+      ? [...otherVolumes, updatedVolume]
+      : [updatedVolume, ...otherVolumes];
+
+    return {
+      volumes,
+      items: mergedItems,
+      hasMediaPermission: true,
+      hasAllFilesAccess: true,
+    };
+  },
+
+  buildSnapshotFromNativeItems(
+    nativeItems: NativeScannedMediaItem[],
+    options: {
+      isExternalDrive?: boolean;
+      volumeLabel?: string;
+      rootPath?: string;
+      existingSnapshot?: VlcLibrarySnapshot;
+    } = {},
+  ): VlcLibrarySnapshot {
+    const isExternalDrive = options.isExternalDrive ?? false;
+    const volumeId = isExternalDrive ? 'ext_browser_drive' : 'internal_music';
+    const volumeLabel =
+      options.volumeLabel ||
+      (isExternalDrive ? 'External Drive' : 'Local Music');
+    const rootPath =
+      options.rootPath ||
+      (isExternalDrive ? volumeLabel : DEFAULT_VLC_MUSIC_FOLDER);
+
+    const mappedItems: VlcMediaEntry[] = nativeItems
+      .map((item, index) => {
+        const playableUrl = toWebViewPlayableUrl(item.uri);
+        if (!playableUrl) return null;
+        return {
+          id: `${volumeId}_${item.id}_${index}`,
+          title: item.title || item.fileName,
+          path: playableUrl,
+          folderName: item.folderName || volumeLabel,
+          relativeFolderPath: item.relativeFolderPath || '',
+          extension: (item.extension || 'MEDIA').toUpperCase(),
+          volumeId,
+          volumeLabel,
+          isExternalDrive,
+          isAudio: Boolean(item.isAudio),
+          sizeBytes: Number(item.sizeBytes) || 0,
+        };
+      })
+      .filter((entry): entry is VlcMediaEntry => entry !== null);
+
+    mappedItems.sort((a, b) =>
+      a.title.toLowerCase().localeCompare(b.title.toLowerCase()),
+    );
+
+    const prev = options.existingSnapshot ?? this.createDefaultSnapshot();
+    const preservedOtherItems = prev.items.filter((item) => {
+      if (item.volumeId === volumeId) return false;
+      if (mappedItems.length > 0 && item.id === 'sample_big_buck_bunny') {
+        return false;
+      }
+      return true;
+    });
+
+    if (mappedItems.length > 0) {
+      for (const oldItem of prev.items) {
+        if (
+          oldItem.volumeId === volumeId &&
+          oldItem.path.startsWith('blob:')
+        ) {
+          try {
+            URL.revokeObjectURL(oldItem.path);
+          } catch {
+            // Ignore revoke failures
+          }
+        }
+      }
+    }
+
+    const mergedItems =
+      mappedItems.length > 0
+        ? [...mappedItems, ...preservedOtherItems]
+        : prev.items;
+
+    const otherVolumes = prev.volumes.filter((v) => v.id !== volumeId);
+    const updatedVolume: StorageVolumeInfo = {
+      id: volumeId,
+      label: volumeLabel,
+      rootPath,
+      isExternalDrive,
+      itemCount: mappedItems.length,
     };
 
     const volumes = isExternalDrive
