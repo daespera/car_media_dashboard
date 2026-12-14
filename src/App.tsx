@@ -64,7 +64,7 @@ const RootShell: React.FC = () => {
   }, []);
 
   return (
-    <div className="relative w-full h-dvh bg-[#0B0F17] text-[#F8FAFC] overflow-hidden flex flex-col">
+    <div className="relative w-full h-dvh bg-[#0B0F17] text-[#F8FAFC] overflow-hidden flex flex-col pt-[env(safe-area-inset-top)] pr-[env(safe-area-inset-right)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)]">
       {quotaExceeded && (
         <div className="bg-amber-50 border-b border-amber-200 text-amber-900 px-4 py-2.5 text-xs md:text-sm text-center sticky top-0 z-50 shadow-sm shrink-0">
           <span>

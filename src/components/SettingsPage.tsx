@@ -65,7 +65,7 @@ export const SettingsPage: React.FC = () => {
   };
 
   return (
-    <div className="fixed inset-0 z-40 bg-[#0B0F17] flex flex-col overflow-hidden">
+    <div className="fixed inset-0 z-40 bg-[#0B0F17] flex flex-col overflow-hidden pt-[env(safe-area-inset-top)] pr-[env(safe-area-inset-right)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)]">
       {/* Guide Dialog */}
       {guideDialog && (
         <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">

@@ -51,13 +51,6 @@ export const DefaultView: React.FC = () => {
 
   return (
     <div className="w-full h-full bg-[#0B0F17] flex flex-col overflow-hidden">
-      {/* AppBar */}
-      <header className="h-14 px-4 bg-[#131923] flex items-center shrink-0">
-        <h1 className="text-lg font-semibold tracking-tight text-[#F8FAFC]">
-          Nav+Media
-        </h1>
-      </header>
-
       {/* Adaptive Split Body */}
       <main className="flex-1 min-h-0 flex overflow-hidden">
         {isPortrait ? (
